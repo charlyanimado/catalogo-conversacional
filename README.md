@@ -160,7 +160,7 @@ Un backoffice conversacional es escritura a la base desde un canal público, as�
 
 ## Documentación
 
-- [`docs/diseno-y-analisis.md`](./docs/diseno-y-analisis.md) — diseño completo: esquema
+- [`docs/design.md`](./docs/design.md) — diseño completo: esquema
   de datos, contrato de las tools, UX del chat, y el análisis de la lista de precios
   real que originó varias decisiones (por qué los tres niveles se guardan explícitos,
   por qué el descuento tiene umbral, qué cambios implica una lista sin nombrarlos).

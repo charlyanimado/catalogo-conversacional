@@ -1,22 +1,30 @@
-# Plan hackathon: catálogo con backoffice conversacional
+# Diseño y análisis
 
-**Pitch en una frase:** el dueño de un comercio administra su catálogo hablando por
-Telegram — precios, productos nuevos, altas y bajas — y el catálogo web se actualiza
-en vivo, con preview y confirmación antes de cada escritura.
+**En una frase:** el dueño de un comercio administra su catálogo hablando — precios,
+productos nuevos, altas y bajas — y el catálogo web se actualiza en vivo, con el
+cambio a la vista y confirmación humana antes de cada escritura.
 
-Evolución de `plan-bot-precios-telegram.md`: ese plan resolvía un caso puntual
-(parsear la lista de precios de una polleria en DynamoDB). Este lo generaliza a
-cualquier catálogo sobre Postgres, con tool calling en vez de un parser monolítico.
+Este documento es el diseño escrito **antes** de construir: esquema de datos, contrato
+de las tools, UX del chat, y el análisis de una lista de precios real que originó varias
+decisiones. Se conserva tal cual porque muestra el razonamiento, no solo el resultado.
 
-> **Supuestos** (ajustar cuando se confirmen las bases del reto): ~48-72 h de
-> desarrollo, sin restricción de nube obligatoria, equipo de 1-2 personas.
-> Si el reto exige AWS, ver la nota de Aurora en "Stack".
+Tres cosas cambiaron al implementarlo, y vale saberlo al leerlo:
+
+- **El modelo corre en Bedrock**, dentro de la cuenta de AWS, invocado por perfil de
+  inferencia. Acá se planteaba como alternativa; terminó siendo el camino principal.
+- **El deploy es ECS Express Mode con Aurora Serverless v2**, no App Runner: App Runner
+  se discontinuó en abril de 2026 y no acepta cuentas nuevas.
+- **El JSON estructurado se pide con una tool forzada**, no con structured outputs, para
+  que el parser funcione igual en cualquiera de los dos endpoints de Bedrock.
+
+Lo que está implementado y cómo levantarlo: [`../README.md`](../README.md).
 
 ---
 
-## 1. Qué ve el jurado (guion de demo, ~90 s)
+## 1. Recorrido de la demo (~90 s)
 
-Pantalla partida: Telegram a la izquierda, catálogo web a la derecha.
+Pantalla partida: el chat a la izquierda, catálogo web a la derecha. El orden no es
+casual: cada paso responde una objeción distinta.
 
 | # | Se escribe en el chat | Qué pasa en pantalla |
 |---|---|---|
@@ -25,11 +33,16 @@ Pantalla partida: Telegram a la izquierda, catálogo web a la derecha.
 | 3 | "agregá Chorizo parrillero a 45 el kilo" | Producto nuevo aparece en la grilla sin recargar. |
 | 4 | *(se pega la lista de precios entera, 25 líneas)* | Diff masivo: 18 cambios, 2 sin match, 1 anomalía. Aplicar → toda la grilla se actualiza. |
 | 5 | "mostrame el historial de la pechuga" | Historial de precios con fecha y autor. |
-| 6 | `/negocio ferreteria-san-jorge` + se pega una lista de ferretería | Mismo bot, otro rubro: cemento por bolsa, fierro por barra, clavos por kilo. La prueba de replicabilidad (Anexo C). |
 
 El paso 4 es el remate: es el trabajo tedioso real resuelto de un tirón. El paso 5
-justifica la decisión de irse a SQL. El paso 6 responde de antemano la pregunta
-"¿esto solo sirve para tu caso?".
+justifica la decisión de irse a SQL.
+
+> **No implementado:** el plan original incluía un sexto paso, cargar un segundo negocio
+> de otro rubro (una ferretería) para demostrar la replicabilidad en vivo. Quedó afuera
+> por tiempo. La infraestructura para eso sí está: los niveles de precio, la jerga y las
+> reglas viven en la tabla `businesses` y el prompt se arma en runtime desde ahí, así que
+> dar de alta otro rubro es un `INSERT` (ver Anexo C). Pero mientras no exista ese seed,
+> es una afirmación de diseño, no una demostración.
 
 **Cierre verbal:** "el catálogo no lo administra un panel, lo administra una
 conversación. Nada se escribe sin que una persona lo confirme, y el conocimiento del
@@ -62,7 +75,7 @@ El webhook queda documentado como el camino de producción, no implementado.
 
 | Pieza | Elección | Motivo |
 |---|---|---|
-| DB | **Postgres 16 en contenedor** | `make up` y el jurado lo reproduce. Cero costo, cero latencia de deploy. El Makefile detecta docker o podman. |
+| DB | **Postgres 16 en contenedor** para desarrollo | `make up` y cualquiera lo reproduce en un comando. El Makefile detecta docker o podman. En producción es Aurora Serverless v2: mismo esquema, cambia `DATABASE_URL`. |
 | Acceso a datos | **`pg` + SQL parametrizado** | El esquema ya está escrito a mano y es la parte interesante del proyecto; un ORM lo duplicaría en TS sin agregar nada. Migraciones = archivos `.sql` versionados. |
 | Runtime | **Node 22 + TypeScript nativo** | Node 22.18+ ejecuta `.ts` borrando tipos: sin tsx, sin esbuild, sin build step. Una dependencia menos que puede fallar. Obliga a `erasableSyntaxOnly` (nada de enum ni namespace). |
 | API | Fastify | Liviano, sirve el JSON del catálogo y el estático del front. |
@@ -340,13 +353,18 @@ público. Conviene tenerlo resuelto y poder decirlo:
   ignora en silencio (no "no autorizado" — eso confirma que el bot existe).
 - **Ningún path de escritura sin confirmación humana.** El LLM no tiene tool que
   escriba directo; solo puede proponer.
-- **La API HTTP es read-only.** El front no expone mutaciones. Si más adelante se
-  agregan, requieren auth — un endpoint abierto que edita precios es exactamente
-  lo que un jurado técnico va a preguntar.
 - **Secretos por `.env`**, nunca en el repo. `.env.example` con placeholders.
 - **`audit_log` en cada escritura**: quién, qué, desde dónde, cuándo.
-- **Inputs del LLM parametrizados** vía ORM. El texto de la lista no llega nunca
-  a un string de SQL.
+- **Inputs del LLM parametrizados.** El texto de la lista no llega nunca a un string
+  de SQL.
+
+> **Corrección sobre lo implementado.** Acá se afirmaba que la API HTTP era solo de
+> lectura. Dejó de ser cierto: para que cualquiera pueda probar el producto sin estar en
+> la allowlist, se agregaron `POST /api/chat` y los endpoints de confirmar y cancelar.
+> El aislamiento se resolvió de otra forma: cada visitante recibe una **copia desechable**
+> del catálogo (`demo-*`, con TTL) y una sesión web solo puede escribir en copias, nunca
+> en el catálogo real. El negocio se deriva del token de sesión, jamás del request. Hay
+> además cupos por sesión y por IP, y `DEMO_CHAT=0` apaga todo el canal.
 
 ---
 
@@ -354,8 +372,8 @@ público. Conviene tenerlo resuelto y poder decirlo:
 
 | Riesgo | Mitigación |
 |---|---|
-| Wifi del evento caído / API del LLM lenta | `MOCK_LLM=1`: 4 prompts del guion con respuestas de tool cacheadas. La DB y el flujo de confirmación son reales; solo se saltea la llamada al modelo. |
-| Telegram inaccesible desde la red del evento | CLI de respaldo (`pnpm chat`) que corre el mismo agente por stdin. Mismo código, distinto transporte. |
+| Wifi caído / modelo lento | `MOCK_LLM=1`. Implementado distinto a lo planeado: en vez de respuestas cacheadas, la importación de listas cae a un parser determinístico que matchea por nombre sin acentos. La base y el flujo de confirmación siguen siendo reales. |
+| Telegram inaccesible | El chat web corre el mismo agente sobre el mismo servicio. Reemplazó a la CLI que figuraba acá. |
 | Todo falla | Video de 90 s grabado la noche anterior. |
 | El LLM inventa un producto o un precio | Validaciones del servicio + `sin_match`/`advertencias` + confirmación humana. Tres capas. |
 | Se toca Aplicar dos veces | `status` chequeado en la transacción; el mensaje se edita y los botones se quitan. |
@@ -375,15 +393,17 @@ Vale enumerarlo en la presentación: muestra criterio, no olvido.
 
 ---
 
-## 13. Pendiente de confirmar
+## 13. Preguntas que estaban abiertas, y cómo se resolvieron
 
-1. Tiempo real disponible y tamaño del equipo.
-2. ¿El reto exige nube o stack concreto? Si exige AWS → Aurora Serverless v2 + Data API.
-3. ¿La rúbrica premia deploy público? Si sí: Neon (Postgres serverless) + Vercel
-   para el front, sin tocar el diseño.
+1. **¿Cuánto tiempo?** Un desarrollador, poco más de un día efectivo. Se cortó el
+   segundo negocio (Anexo C) y quedó todo lo demás.
+2. **¿El reto exige nube?** Recomienda AWS sin obligarlo. Se fue a AWS completo: el
+   modelo en Bedrock dentro de la cuenta, Aurora Serverless v2 y ECS Express Mode.
+3. **¿Hace falta deploy público?** Sí, es entregable. Resuelto con ECS Express Mode en
+   vez de App Runner, que se discontinuó en abril de 2026 y no acepta cuentas nuevas.
 
-Referencias: `parse-list.poc.ts` (prompt del parser, se recicla en `importar_lista`),
-`plan-bot-precios-telegram.md` (plan original sobre DynamoDB).
+Referencia: `parse-list.poc.ts` (el prompt del parser original, reciclado en
+`src/agent/import-list.ts`).
 
 ---
 
@@ -894,10 +914,12 @@ Cambia de "bot para pollerías" a:
 Onboarding de un comercio nuevo: cargar catálogo, definir tiers, escribir 4-5 reglas.
 Sin tocar código, sin deploy, sin desarrollador.
 
-### C.4 Movida de demo: dos negocios en el escenario
+### C.4 Dos negocios en la misma demo (no implementado)
 
-Esto convierte la debilidad en el titular. Al guion del punto 1 se le agrega un
-paso final:
+> Lo que sigue **no se construyó**. El comando `/negocio` no existe y no hay seed de
+> ferretería. Lo que sí está: la tabla `businesses` con sus niveles y reglas, y el prompt
+> armándose en runtime desde esa fila. Eso sostiene la afirmación de que agregar un rubro
+> es configuración; lo de abajo era el paso que la habría *demostrado*.
 
 ```
 Jefe · 09:50
