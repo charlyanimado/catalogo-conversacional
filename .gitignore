@@ -1,0 +1,14 @@
+node_modules/
+
+# Secretos: solo se versiona el ejemplo con placeholders.
+.env
+.env.*
+!.env.example
+
+*.log
+env-check.txt
+.DS_Store
+
+# Del agente se versiona el steering (son convenciones del proyecto), no el resto.
+.kiro/*
+!.kiro/steering/

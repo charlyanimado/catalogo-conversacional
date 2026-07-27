@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Catálogo conversacional</title>
+<!-- Play CDN: sin build step, una cosa menos que puede fallar en el escenario. -->
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  @keyframes flash {
+    0%   { background-color: rgb(254 240 138); transform: scale(1.015); }
+    100% { background-color: transparent;      transform: scale(1); }
+  }
+  .flash { animation: flash 3s ease-out; }
+  @media (prefers-reduced-motion: reduce) { .flash { animation: none; outline: 2px solid rgb(250 204 21); } }
+  .diff { font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body class="bg-slate-50 text-slate-900">
+
+<header class="sticky top-0 z-10 border-b border-slate-200 bg-white/90 backdrop-blur">
+  <div class="mx-auto flex max-w-7xl flex-wrap items-center gap-4 px-4 py-3">
+    <h1 id="biz" class="text-lg font-semibold">Catálogo</h1>
+    <label class="sr-only" for="search">Buscar producto</label>
+    <input id="search" type="search" placeholder="Buscar producto…"
+           class="w-56 rounded-lg border border-slate-300 px-3 py-1.5 text-sm
+                  focus:border-slate-500 focus:outline-none focus:ring-2 focus:ring-slate-200" />
+    <label class="flex items-center gap-2 text-sm text-slate-600">
+      <input id="inactivos" type="checkbox" class="rounded border-slate-300" />
+      ver inactivos
+    </label>
+    <p id="status" aria-live="polite" class="ml-auto text-sm text-slate-500">conectando…</p>
+  </div>
+</header>
+
+<div class="mx-auto grid max-w-7xl gap-6 px-4 py-6 lg:grid-cols-[1fr_400px]">
+  <main id="app"></main>
+
+  <!-- El chat de la demo escribe sobre una COPIA del catálogo, propia de cada
+       visitante. El catálogo real se administra por Telegram, con allowlist. -->
+  <aside class="lg:sticky lg:top-20 lg:h-[calc(100vh-6rem)]">
+    <section class="flex h-[32rem] flex-col rounded-xl border border-slate-200 bg-white shadow-sm lg:h-full">
+      <header class="border-b border-slate-200 px-4 py-3">
+        <h2 class="font-semibold">Administrá hablando</h2>
+        <p id="demoNote" class="mt-0.5 text-xs text-slate-500">
+          Copia privada del catálogo, solo para vos.
+        </p>
+      </header>
+
+      <div id="chat" class="flex-1 space-y-3 overflow-y-auto px-4 py-3 text-sm" aria-live="polite"></div>
+
+      <form id="chatForm" class="border-t border-slate-200 p-3">
+        <div class="flex items-end gap-2">
+          <label class="sr-only" for="chatInput">Mensaje</label>
+          <textarea id="chatInput" rows="2" placeholder="subí la pechuga a 32"
+            class="min-h-[2.5rem] flex-1 resize-y rounded-lg border border-slate-300 px-3 py-2 text-sm
+                   focus:border-slate-500 focus:outline-none focus:ring-2 focus:ring-slate-200"></textarea>
+          <button id="chatSend" type="submit"
+            class="rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white
+                   hover:bg-slate-700 disabled:opacity-50">Enviar</button>
+        </div>
+        <p class="mt-2 text-[11px] leading-tight text-slate-400">
+          Nada se guarda sin que toques Aplicar. Enter envía, Shift+Enter hace salto de línea.
+        </p>
+      </form>
+    </section>
+  </aside>
+</div>
+
+<script>
+const app = document.getElementById("app");
+const statusEl = document.getElementById("status");
+const bizEl = document.getElementById("biz");
+const searchEl = document.getElementById("search");
+const inactivosEl = document.getElementById("inactivos");
+const chatEl = document.getElementById("chat");
+const chatForm = document.getElementById("chatForm");
+const chatInput = document.getElementById("chatInput");
+const chatSend = document.getElementById("chatSend");
+const demoNote = document.getElementById("demoNote");
+
+let currency = "BOB";
+let tierLabels = {};
+let filter = "";
+let lastFetch = null;
+let snapshot = new Map();   // "productId:tier" -> monto anterior
+let firstRender = true;
+
+// Sesión de demo: el servidor deriva de este token la copia del catálogo sobre la
+// que se puede escribir. Se guarda para que un F5 no gaste una copia nueva.
+let session = localStorage.getItem("demoSession");
+let bizSlug = localStorage.getItem("demoBusiness");
+let lastRotate = 0;   // freno para no crear una copia por cada poll fallido
+
+const money = (n) =>
+  new Intl.NumberFormat("es-BO", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n);
+
+const fold = (s) => s.normalize("NFD").replace(/\p{Diacritic}/gu, "").toLowerCase();
+
+const escapeHtml = (s) =>
+  String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+function tick() {
+  if (!lastFetch) return;
+  const secs = Math.round((Date.now() - lastFetch) / 1000);
+  statusEl.textContent = secs < 2 ? "actualizado ahora" : `actualizado hace ${secs}s`;
+}
+
+async function load(allowRetry = true) {
+  const params = new URLSearchParams();
+  if (inactivosEl.checked) params.set("inactivos", "1");
+  if (bizSlug) params.set("business", bizSlug);
+
+  const res = await fetch("/api/products?" + params);
+  if (res.ok) return res.json();
+
+  // La copia de demo pudo vencer (o desaparecer con un reset de la base). En vez de
+  // dejar la pantalla vacía, se descarta la sesión y se pide una nueva. Con un freno:
+  // el catálogo se consulta cada 2 s y sin límite esto creaba una copia por poll.
+  if (bizSlug && allowRetry && Date.now() - lastRotate > 30000) {
+    lastRotate = Date.now();
+    localStorage.removeItem("demoSession");
+    localStorage.removeItem("demoBusiness");
+    session = null;
+    bizSlug = null;
+    snapshot = new Map();
+    firstRender = true;
+    await newSession().catch(() => {});
+    return load(false);
+  }
+
+  throw new Error((await res.json().catch(() => ({}))).error ?? res.statusText);
+}
+
+function render(data) {
+  currency = data.business.currency === "BOB" ? "Bs" : data.business.currency;
+  bizEl.textContent = data.business.name;
+  tierLabels = Object.fromEntries(data.business.tiers.map((t) => [t.code, t.label]));
+
+  const visible = data.products.filter(
+    (p) => !filter || fold(p.name).includes(fold(filter)) || fold(p.category).includes(fold(filter)),
+  );
+
+  const byCategory = new Map();
+  for (const p of visible) {
+    if (!byCategory.has(p.category)) byCategory.set(p.category, []);
+    byCategory.get(p.category).push(p);
+  }
+
+  app.innerHTML = "";
+  if (!visible.length) {
+    app.innerHTML = `<p class="py-12 text-center text-slate-500">Nada coincide con “${escapeHtml(filter)}”.</p>`;
+    return;
+  }
+
+  for (const [category, items] of byCategory) {
+    const section = document.createElement("section");
+    section.className = "mb-8";
+    section.innerHTML = `
+      <h2 class="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-500">${escapeHtml(category)}</h2>
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3"></div>`;
+    const grid = section.querySelector("div");
+
+    for (const p of items) {
+      const changed = p.prices.some(
+        (pr) => snapshot.has(`${p.id}:${pr.tier}`) && snapshot.get(`${p.id}:${pr.tier}`) !== pr.amount,
+      );
+      const isNew = !firstRender && !p.prices.some((pr) => snapshot.has(`${p.id}:${pr.tier}`));
+
+      const card = document.createElement("article");
+      card.className =
+        "rounded-xl border border-slate-200 bg-white p-4 shadow-sm" + (p.active ? "" : " opacity-60");
+      if (changed || isNew) card.classList.add("flash");
+
+      const single = p.prices.length === 1;
+      card.innerHTML = `
+        <div class="flex items-start justify-between gap-2">
+          <h3 class="font-medium leading-tight">${escapeHtml(p.name)}</h3>
+          ${p.active ? "" : `<span class="rounded bg-slate-200 px-1.5 py-0.5 text-[11px] text-slate-600">inactivo</span>`}
+          ${isNew ? `<span class="rounded bg-emerald-100 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700">nuevo</span>` : ""}
+        </div>
+        ${
+          single
+            ? `<p class="mt-2 text-2xl font-semibold tabular-nums">${currency} ${money(p.prices[0].amount)}
+                 <span class="text-sm font-normal text-slate-500">/ ${escapeHtml(p.unit)}</span></p>`
+            : `<dl class="mt-2 space-y-1">${p.prices
+                .map(
+                  (pr) => `<div class="flex items-baseline justify-between gap-3">
+                    <dt class="text-sm text-slate-500">${escapeHtml(tierLabels[pr.tier] ?? pr.tier)}</dt>
+                    <dd class="text-lg font-semibold tabular-nums">${currency} ${money(pr.amount)}</dd>
+                  </div>`,
+                )
+                .join("")}
+               <p class="pt-1 text-xs text-slate-400">por ${escapeHtml(p.unit)}</p></dl>`
+        }
+        ${
+          p.discount
+            ? `<p class="mt-2 inline-block rounded bg-amber-50 px-2 py-0.5 text-xs text-amber-800">
+                 −${currency} ${money(p.discount.amount)} desde ${p.discount.minQty} ${escapeHtml(p.unit)}</p>`
+            : ""
+        }`;
+      grid.appendChild(card);
+    }
+    app.appendChild(section);
+  }
+
+  const next = new Map();
+  for (const p of data.products) for (const pr of p.prices) next.set(`${p.id}:${pr.tier}`, pr.amount);
+  snapshot = next;
+  firstRender = false;
+}
+
+async function poll() {
+  try {
+    render(await load());
+    lastFetch = Date.now();
+    tick();
+  } catch (err) {
+    statusEl.textContent = "sin conexión con la API";
+    console.error(err);
+  }
+}
+
+searchEl.addEventListener("input", (e) => {
+  filter = e.target.value.trim();
+  poll();
+});
+inactivosEl.addEventListener("change", poll);
+
+// ---------------------------------------------------------------------------
+// Chat
+// ---------------------------------------------------------------------------
+
+function bubble(role, html) {
+  const wrap = document.createElement("div");
+  wrap.className = role === "user" ? "flex justify-end" : "flex justify-start";
+  const inner = document.createElement("div");
+  inner.className =
+    "max-w-[92%] rounded-xl px-3 py-2 " +
+    (role === "user"
+      ? "bg-slate-900 text-white"
+      : role === "error"
+        ? "bg-rose-50 text-rose-800 border border-rose-200"
+        : "bg-slate-100 text-slate-800");
+  inner.innerHTML = html;
+  wrap.appendChild(inner);
+  chatEl.appendChild(wrap);
+  chatEl.scrollTop = chatEl.scrollHeight;
+  return inner;
+}
+
+/** Tarjeta del diff con los botones. Confirmar es siempre un acto humano. */
+function proposalCard(proposal) {
+  const card = document.createElement("div");
+  card.className = "rounded-xl border border-amber-300 bg-amber-50 p-3";
+  card.innerHTML = `
+    <p class="text-xs font-semibold uppercase tracking-wide text-amber-800">
+      ${proposal.count} cambio${proposal.count === 1 ? "" : "s"} para confirmar
+    </p>
+    <pre class="diff mt-2 overflow-x-auto whitespace-pre text-[12px] leading-5 text-slate-800">${escapeHtml(proposal.diff)}</pre>
+    ${
+      proposal.notes.length
+        ? `<ul class="mt-2 space-y-1 text-[12px] text-amber-900">
+             ${proposal.notes.map((n) => `<li>⚠️ ${escapeHtml(n)}</li>`).join("")}
+           </ul>`
+        : ""
+    }
+    <div class="mt-3 flex gap-2">
+      <button data-act="apply" class="rounded-lg bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500">✅ Aplicar</button>
+      <button data-act="cancel" class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm hover:bg-slate-50">❌ Cancelar</button>
+    </div>`;
+
+  const done = (html, cls) => {
+    card.className = `rounded-xl border p-3 ${cls}`;
+    card.innerHTML = html;
+    chatEl.scrollTop = chatEl.scrollHeight;
+  };
+
+  card.querySelector('[data-act="apply"]').addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    e.target.textContent = "aplicando…";
+    try {
+      const res = await api(`/api/changes/${proposal.id}/apply`, {});
+      done(
+        `<p class="text-sm font-medium text-emerald-800">✅ Aplicado · ${res.applied} cambio${res.applied === 1 ? "" : "s"}</p>
+         <pre class="diff mt-2 overflow-x-auto whitespace-pre text-[12px] leading-5 text-slate-700">${escapeHtml(res.diff)}</pre>`,
+        "border-emerald-300 bg-emerald-50",
+      );
+      poll(); // el catálogo de la izquierda se actualiza al instante
+    } catch (err) {
+      done(
+        `<p class="text-sm text-rose-800">No se pudo aplicar: ${escapeHtml(err.message)}</p>`,
+        "border-rose-200 bg-rose-50",
+      );
+    }
+  });
+
+  card.querySelector('[data-act="cancel"]').addEventListener("click", async () => {
+    await api(`/api/changes/${proposal.id}/cancel`, {}).catch(() => {});
+    done(
+      `<p class="text-sm text-slate-600">❌ Cancelado. No se cambió nada.</p>`,
+      "border-slate-200 bg-slate-50",
+    );
+  });
+
+  chatEl.appendChild(card);
+  chatEl.scrollTop = chatEl.scrollHeight;
+}
+
+async function api(path, body) {
+  const res = await fetch(path, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-demo-session": session ?? "" },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.ok) return data;
+  // 401/410: la copia venció o el token no vale. Se pide una nueva y se reintenta.
+  if (res.status === 401 || res.status === 410) {
+    await newSession();
+    const retry = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-demo-session": session ?? "" },
+      body: JSON.stringify(body),
+    });
+    const retryData = await retry.json().catch(() => ({}));
+    if (retry.ok) return retryData;
+    throw new Error(retryData.error ?? retry.statusText);
+  }
+  throw new Error(data.error ?? res.statusText);
+}
+
+async function newSession() {
+  const res = await fetch("/api/demo/session", { method: "POST" });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error ?? res.statusText);
+  session = data.session;
+  bizSlug = data.business.slug;
+  localStorage.setItem("demoSession", session);
+  localStorage.setItem("demoBusiness", bizSlug);
+  return data;
+}
+
+async function ensureSession() {
+  if (session && bizSlug) return;
+  await newSession();
+}
+
+chatForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const message = chatInput.value.trim();
+  if (!message) return;
+
+  chatInput.value = "";
+  chatSend.disabled = true;
+  bubble("user", escapeHtml(message).replace(/\n/g, "<br>"));
+  const thinking = bubble("bot", "⏳ Un segundo…");
+
+  try {
+    await ensureSession();
+    const res = await api("/api/chat", { message });
+    thinking.parentElement.remove();
+    if (res.text) bubble("bot", escapeHtml(res.text).replace(/\n/g, "<br>"));
+    for (const proposal of res.proposals) proposalCard(proposal);
+    if (typeof res.remaining === "number" && res.remaining <= 5) {
+      demoNote.textContent = `Te quedan ${res.remaining} mensajes en esta demo.`;
+    }
+    poll();
+  } catch (err) {
+    thinking.parentElement.remove();
+    bubble("error", escapeHtml(err.message));
+  } finally {
+    chatSend.disabled = false;
+    chatInput.focus();
+  }
+});
+
+chatInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    chatForm.requestSubmit();
+  }
+});
+
+bubble(
+  "bot",
+  `Hola. Administrá el catálogo hablando, sin formato ni comandos. Por ejemplo:
+   <ul class="mt-1 list-disc pl-4 text-slate-600">
+     <li>¿cuánto está la pechuga?</li>
+     <li>subí la pechuga a 32</li>
+     <li>agregá Chorizo parrillero a 45 el kilo</li>
+     <li>historial de la pechuga</li>
+     <li>…o pegá la lista de precios entera del día</li>
+   </ul>
+   <p class="mt-1 text-slate-600">Cada cambio te lo muestro antes de guardarlo.</p>`,
+);
+
+// Sesión y primer render en paralelo: si el sandbox falla, el catálogo real igual se ve.
+ensureSession()
+  .then(poll)
+  .catch((err) => {
+    demoNote.textContent = "El chat de demo no está disponible ahora.";
+    console.error(err);
+    poll();
+  });
+
+setInterval(poll, 2000);
+setInterval(tick, 1000);
+</script>
+</body>
+</html>
